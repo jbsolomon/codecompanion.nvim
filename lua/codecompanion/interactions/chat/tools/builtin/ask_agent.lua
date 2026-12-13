@@ -28,7 +28,7 @@ local function build_message(args)
   if args.tools and #args.tools > 0 then
     message = message
       .. fmt(
-        "\n\n## Tools granted to you\n%s\nEach of your tool calls is shown to the user for approval, so state plainly what each is for.",
+        "\n\n## Tools granted to you\n%s\nEach of your tool calls is shown to the user for approval, so state plainly what each is for. Call each tool with the arguments its own schema requires, and no others: an argument the schema does not define is silently ignored, so a wrong or invented one fails without telling you.",
         table.concat(args.tools, ", ")
       )
   else
