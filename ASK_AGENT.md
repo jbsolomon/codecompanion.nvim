@@ -137,9 +137,8 @@ By default the parent gets the delegate's answer and nothing else. The answer
 is the payload of the delegation; the delegate's tool calls and their arguments
 are a question about a chat the parent does not own.
 
-Arguments are the leak. `target_from` extracts one argument per call from a
-hardcoded key list, and a `run_command` target is the whole command line, so a
-token in it reaches the parent. Paths also disclose the user's home directory
+Arguments are the leak. A `run_command` argument is the whole command line, so
+a token in it reaches the parent. Paths also disclose the user's home directory
 and repo layout.
 
 So the trail is opt-in, per tool call, through the `audit` argument. The user's
@@ -153,11 +152,37 @@ while the delegate's buffer was already closed.
 `opts.allow_audit = false` removes the capability. `audit = true` is then
 ignored and the answer comes back alone.
 
-The trail is capped at `MAX_AUDIT_ENTRIES = 20`. `MAX_OUTPUT` truncation also
-exists but it truncates the tail, so it would eat the answer rather than the
-trail. The cap bounds the trail so that the answer keeps its place.
+**The trail is a record, not a summary.** Every call, in the order made, with
+its arguments intact. A summary of an audit is not an audit: the parent cannot
+tell one command from nineteen hidden ones, so it has to guess, and the guess
+is where errors come from.
 
-### 3.5 The watchdog measures the model, not the user
+`MAX_OUTPUT = 25000` bounds the whole payload. The answer is assembled first
+and is never cut by the trail. If the trail exceeds what is left, it is cut at
+a **line boundary** so no call is half-present, and the omission is counted
+rather than silent. Cutting the tail instead, as `finish()` does for an
+unbounded payload, would eat the answer.
+
+### 3.5 The delegate is told how to submit its answer
+
+Only the delegate's **last** LLM message with no tool calls is read. Everything
+before it is discarded, whether it was a plan, a progress note or a question to
+itself.
+
+Without saying so, the delegate writes its working notes as though they were
+the deliverable, and the last of them is what arrives. A delegate asked to
+report on remaining tasks returned a fragment of its final turn — a sentence
+about two flags and a status column — because it had been working across
+thirty-two tool calls and several intermediate messages, and nothing told it
+that only the last one counts.
+
+`build_message` therefore carries a "How to submit your answer" section. It
+states that the last message is the only one read, that it must stand alone,
+and that a report asked for is the report. This is a prompt, not a mechanism:
+`read_answer` cannot tell a working note from a deliverable, so the delegate
+has to.
+
+### 3.6 The watchdog measures the model, not the user
 
 `vim.fn.timer_start` runs on wall-clock time. If the delegate is sitting on an
 approval prompt, the elapsed time is the *user's* keypress time, not the
@@ -172,7 +197,7 @@ the deadline still leaves the delegate working, and a one-shot check would fail
 it. The implementation tracks a `deadline` and re-arms for whatever time
 remains, so the timeout is a real budget rather than a single sample.
 
-### 3.6 Depth is per-chat state, not a config mutation
+### 3.7 Depth is per-chat state, not a config mutation
 
 `ask_agent` must not recurse forever. The child gets `ask_agent` back, but at
 `depth + 1`.
@@ -203,7 +228,7 @@ which is strictly later.
 
 `MAX_DEPTH = 3`.
 
-### 3.7 Schema enums are expanded at registration, not at call time
+### 3.8 Schema enums are expanded at registration, not at call time
 
 The schema is captured once per chat (`add_schema` stores
 `resolved_tool.schema`) and JSON-encoded on every request. So a static enum
@@ -226,7 +251,7 @@ enums under pressure, so `ask_agent` re-validates both the agent name and the
 tool names and returns a listing error. Both layers are required — but only when
 `agents` is configured. See §4.
 
-### 3.8 `format_summary` truncates and escapes
+### 3.9 `format_summary` truncates and escapes
 
 `tool_calls.format_summary` collapses whitespace, truncates the detail to 100
 characters, and runs `escape_formatting` over the whole string.
@@ -239,7 +264,7 @@ Consequences, both deliberate:
 
 The 100-char limit is shared by every tool and was not changed.
 
-### 3.9 `output.success` is what reaches the chat
+### 3.10 `output.success` is what reaches the chat
 
 `output_cb` advances the orchestrator. It does **not** write to the chat.
 `output.success` is the only place that calls `chat:add_tool_output`. An empty
@@ -264,7 +289,7 @@ interactions.chat.tools.ask_agent = {
 ```
 
 There is no depth key in user config. Depth lives in the delegation table,
-keyed by chat buffer — see §3.6.
+keyed by chat buffer — see §3.7.
 
 `agents` is the list offered in the schema. When set, it is **also** enforced
 at runtime, and an omitted agent choice resolves to `agents[1]`. When nil, the
@@ -293,14 +318,15 @@ The output has two parts, and only the first is on by default:
 ```
 <the delegate's answer>
 
-Audit trail of the agent's calls (3 shown of 3):
-- read_file /tmp/secret.txt
-- run_command curl -H "Authorization: Bearer sk-..." ...
+Audit trail of the agent's 2 calls:
+- read_file {"filepath": "/tmp/secret.txt"}
+- run_command {"cmd": "curl -H \"Authorization: Bearer sk-...\" ..."}
 ```
 
-The trail appears **after** the answer, never before. It exists only when the
-parent passed `audit = true` on the tool call, and only when the user let that
-call through. See §3.4.
+Every call is present, in the order made, with its arguments whole. The trail
+appears **after** the answer, never before. It exists only when the parent
+passed `audit = true` on the tool call, and only when the user let that call
+through. See §3.4.
 
 ---
 
@@ -327,9 +353,10 @@ at which a call could be added before `on_completed` reads the history.
 - The tab-opening path (needs a real window event loop).
 - Whether pressing `g2` in the child resumes the child. **Verified by hand,
   never headless.** This is the weakest point in the test suite.
-- The audit trail's target extraction. `target_from` is heuristic and is tested
-  only through a single `read_file` argument.
-- `MAX_AUDIT_ENTRIES`. Not exercised; no test builds more than 20 calls.
+- The audit trail's line-boundary cut. No test builds a trail long enough to
+  exceed `MAX_OUTPUT`, so the omission count is untested.
+- That the delegate obeys the "How to submit your answer" instruction. It is a
+  prompt, not a mechanism, and only a live adapter can show whether it works.
 - Depth propagation across a real two-level chain. The delegation table is
   tested directly, but no test drives a grandchild.
 
@@ -350,11 +377,10 @@ fold callback, which still holds the buffer.
 - **`test_init.lua` has 10 failures** in its `cli()` group. Pre-existing;
   confirmed by `git stash`. Not caused by this work. A full `MiniTest.run()`
   also exceeds a 300s wall clock, so run individual files rather than the suite.
-- **The audit trail's target extraction is a heuristic.** A hardcoded
-  `TARGET_KEYS` list (`filepath`, `path`, `cmd`, `url`, ...). A tool that names
-  its target differently degrades to a bare tool name. The heuristic cannot
-  hide a secret that sits outside those keys either — a token in a `content`
-  argument is not extracted and so is not shown.
+- **The audit trail can be large.** Every call carries its arguments intact, so
+  a delegate that ran eighty shell commands produces eighty full command lines.
+  `MAX_OUTPUT` bounds the payload and the trail is cut at a line boundary, but
+  the cut means the parent sees fewer calls, not shorter ones.
 - **The tools enum is global, not per-chat.** It lists every configured tool,
   not just the ones this chat has loaded. Using `in_use` would be accurate but
   `add_schema` runs before `in_use[tool] = true`, and tools are added one at a
@@ -429,12 +455,14 @@ answer. Ordering is undefined.
 ### 8.5 Result aggregation
 
 `build_audit` and `read_answer` are per-child. With N children the parent
-needs N trails plus N answers, and the 12000-char `MAX_OUTPUT` cap is applied
-per answer in `finish()`. Aggregating N capped answers can still exceed what
-the parent's context wants.
+needs N trails plus N answers, and `MAX_OUTPUT` is applied per payload in
+`finish()`. Aggregating N capped payloads can still exceed what the parent's
+context wants.
 
-The audit cap does not help here. `MAX_AUDIT_ENTRIES` bounds one trail, so N
-trails cost N times the cap.
+`MAX_OUTPUT` bounds one delegation, so N delegations cost N times it. With the
+trail carrying every call's arguments whole, that is a large multiple: a
+delegate that ran eighty shell commands produces eighty full command lines,
+and three such children produce two hundred and forty.
 
 Decide the aggregation shape before writing the concurrency: per-child blocks
 labelled by agent name is the obvious one, but it multiplies the output size.

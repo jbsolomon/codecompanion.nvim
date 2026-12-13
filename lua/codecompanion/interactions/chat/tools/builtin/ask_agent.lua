@@ -7,13 +7,12 @@ local fmt = string.format
 local CONSTANTS = {
   -- A chain of agents delegating to each other must not run forever
   MAX_DEPTH = 3,
-  -- The parent only needs the answer, not a transcript
-  MAX_OUTPUT = 12000,
+  -- The whole payload: the answer first, then the audit trail when one was
+  -- requested. The answer is never cut by the trail, so the trail is what
+  -- gives way, and it gives way at a call boundary.
+  MAX_OUTPUT = 25000,
   -- Seconds to wait for a delegate before giving up
   DEFAULT_TIMEOUT = 300,
-  -- The audit trail is one line per call, in order. Capping it bounds what a
-  -- delegate that read a hundred files can put in the parent's context.
-  MAX_AUDIT_ENTRIES = 20,
 }
 
 ---Build the task message the delegate receives
@@ -21,7 +20,7 @@ local CONSTANTS = {
 ---@return string
 local function build_message(args)
   local message =
-    "You have been invoked to complete a single subtask by another agent. Work autonomously and don't ask questions. Answer with the result only; no preamble."
+    "You have been invoked to complete a single subtask by another agent. Work autonomously and don't ask questions."
   message = message .. fmt("\n\n## Task\n%s", args.task)
   if args.context and args.context ~= "" then
     message = message .. fmt("\n\n## Context\n%s", args.context)
@@ -35,6 +34,15 @@ local function build_message(args)
   else
     message = message .. "\n\n## Tools granted to you\nNone. You have no tools; answer from the task and context alone."
   end
+
+  -- The caller is given one message and nothing else, so the delegate has to
+  -- know that its working notes are discarded. Without this it writes them as
+  -- though they were the deliverable, and the last of them is what arrives.
+  message = message
+    .. "\n\n## How to submit your answer\n"
+    .. "You are given several turns. Only your **last** message is read; everything before it is discarded, whether it was a plan, a progress note or a question to yourself.\n"
+    .. "So: work in as many turns as you need, then finish with one final message that is the complete answer on its own. It must not refer to earlier turns, to a previous message, or to work you intend to do next. No preamble, no \"I will now\", no trailing offer to continue. If the task asked for a report, that message is the report."
+
   return message
 end
 
@@ -107,7 +115,7 @@ You decide what the agent may do: pass the tool names it needs in the `tools` ar
 
 The answer you get back is the agent's answer. Report it to the user.
 
-Set `audit = true` to also receive a record of the calls the agent made, each with its argument target, placed after the answer. The record is the least controlled part of the output: a delegate that ran a shell command can put a secret in it. The user decides, per call, whether you see it. When they withhold it the answer says so. Don't request audit for a subtask whose answer already tells you what you need.]],
+Set `audit = true` to also receive a record of every call the agent made, in order, each with its arguments whole, placed after the answer. The record is the least controlled part of the output: a delegate that ran a shell command can put a secret in it. The user decides, per call, whether you see it. When they withhold it the answer says so. Don't request audit for a subtask whose answer already tells you what you need.]],
 
   schema = {
     type = "function",
@@ -233,6 +241,11 @@ Set `audit = true` to also receive a record of the calls the agent made, each wi
       local watchdog
       local approval_group
 
+      -- The audit is one parameter of the tool call, so it needs no second
+      -- prompt. The user approves the call knowing the audit is in it, or
+      -- rejects the call.
+      local wants_audit = args.audit == true and audit_permitted(tool_opts)
+
       ---@param status "success"|"error"
       ---@param content string
       local function finish(status, content)
@@ -342,44 +355,11 @@ Set `audit = true` to also receive a record of the calls the agent made, each wi
         return calls
       end
 
-      -- Pull the one field that identifies the target of a call. Tools differ,
-      -- so this is a best-effort pick from the argument keys that matter.
-      local TARGET_KEYS = {
-        filepath = true,
-        path = true,
-        file = true,
-        query = true,
-        cmd = true,
-        command = true,
-        url = true,
-        pattern = true,
-        search = true,
-      }
-
-      ---@param arguments string|nil
-      ---@return string|nil
-      local function target_from(arguments)
-        if type(arguments) ~= "string" or arguments == "" then
-          return nil
-        end
-        local ok, decoded = pcall(vim.json.decode, arguments)
-        if not ok or type(decoded) ~= "table" then
-          return nil
-        end
-        for key, value in pairs(decoded) do
-          if TARGET_KEYS[key] and type(value) == "string" and value ~= "" then
-            -- Keep it to one line and short enough for the caller to read
-            local first_line = vim.trim(value:match("^[^\n]*") or value)
-            if #first_line > 120 then
-              first_line = first_line:sub(1, 117) .. "..."
-            end
-            return first_line
-          end
-        end
-        return nil
-      end
-
-      ---Render the audit trail: one line per call, in the order made
+      -- Render the audit trail: every call, in the order made, with its
+      -- arguments intact. A summary of an audit is not an audit: the caller
+      -- cannot tell one command from nineteen hidden ones, and has to guess.
+      -- So nothing is dropped except at a call boundary, and the drop is
+      -- counted rather than silent.
       ---@param calls { name: string, arguments: string|nil }[]
       ---@return string
       local function build_audit(calls)
@@ -387,47 +367,48 @@ Set `audit = true` to also receive a record of the calls the agent made, each wi
           return "The agent made no tool calls."
         end
 
-        local shown = #calls
-        local omitted = 0
-        if #calls > CONSTANTS.MAX_AUDIT_ENTRIES then
-          shown = CONSTANTS.MAX_AUDIT_ENTRIES
-          omitted = #calls - shown
-        end
-
         local lines = {}
-        for index = 1, shown do
-          local call = calls[index]
-          local line = fmt("- %s", call.name)
-          local target = target_from(call.arguments)
-          if target then
-            line = line .. fmt(" %s", target)
+        for _, call in ipairs(calls) do
+          local arguments = call.arguments
+          if type(arguments) ~= "string" or arguments == "" then
+            arguments = "{}"
           end
-          table.insert(lines, line)
+          table.insert(lines, fmt("- %s %s", call.name, arguments))
         end
 
-        return fmt(
-          "Audit trail of the agent's calls (%d shown of %d):\n%s",
-          shown,
-          #calls,
-          table.concat(lines, "\n")
-            .. (omitted > 0 and fmt("\n- ... and %d more", omitted) or "")
-        )
+        return fmt("Audit trail of the agent's %d calls:\n%s", #calls, table.concat(lines, "\n"))
       end
 
-      -- The audit is one parameter of the tool call, so it needs no second
-      -- prompt. The user approves the call knowing the audit is in it, or
-      -- rejects the call.
-      local wants_audit = args.audit == true and audit_permitted(tool_opts)
-
-      ---Hand the answer to the parent, with the audit trail behind it when the
-      ---parent asked for one
+      -- Hand the answer to the parent, with the audit trail behind it when the
+      -- parent asked for one. The answer is always first and always whole, so
+      -- the trail is what gives way when the budget runs out, and it gives way
+      -- at a call boundary with the omission counted rather than silent.
       ---@param answer string
       ---@param calls { name: string, arguments: string|nil }[]
       local function deliver(answer, calls)
         if not wants_audit then
           return finish("success", answer)
         end
-        return finish("success", fmt("%s\n\n%s", answer, build_audit(calls)))
+
+        local trail = build_audit(calls)
+        local budget = CONSTANTS.MAX_OUTPUT - #answer - 64
+        if budget > 0 and #trail > budget then
+          -- Cut at a line boundary so no call is half-present
+          local kept = {}
+          local used = 0
+          for _, line in ipairs(vim.split(trail, "\n", { plain = true })) do
+            if used + #line + 1 > budget then
+              break
+            end
+            used = used + #line + 1
+            table.insert(kept, line)
+          end
+          local dropped = #calls - #kept + 1
+          trail = table.concat(kept, "\n")
+            .. fmt("\n- ... %d calls omitted: the trail exceeded its share of the output budget", dropped)
+        end
+
+        return finish("success", fmt("%s\n\n%s", answer, trail))
       end
 
       -- Register the child's depth before the chat is built. Chat.new creates
