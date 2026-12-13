@@ -144,6 +144,15 @@ function Tools:_resolve_and_prepare_tool(tool)
   -- Merge options
   prepared_tool.opts = vim.tbl_extend("force", prepared_tool.opts or {}, tool_config.opts or {})
 
+  -- Record which chat this tool is running in, so a tool can look up state
+  -- that belongs to the chat rather than to the shared config. ask_agent uses
+  -- this to find its delegation depth. Set here rather than at registration
+  -- because the queued tool object is what executes, and registration and
+  -- execution can belong to different chats.
+  if self.chat and self.chat.bufnr then
+    prepared_tool.opts._chat_bufnr = self.chat.bufnr
+  end
+
   -- Handle environment variables
   if prepared_tool.env then
     local env = type(prepared_tool.env) == "function" and prepared_tool.env(vim.deepcopy(prepared_tool)) or {}

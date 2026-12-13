@@ -85,11 +85,70 @@ local function add_system_prompt(chat, opts)
   end
 end
 
+---Expand the enum markers in a tool's schema. `tools_enum` on an array's items
+---becomes the list of tools this chat has; `agents_enum` on a string property
+---becomes the list of agents the user configured for delegation. The schema is
+---captured once per chat and JSON-encoded on every request, so this is the
+---point at which both lists are known.
+---@param schema table The tool's schema
+---@param names string[] The tool names to offer
+---@param agents string[]|nil The agent names to offer, or nil to leave the
+---  property unconstrained
+---@return nil
+local function expand_enums(schema, names, agents)
+  local properties = schema
+    and schema["function"]
+    and schema["function"].parameters
+    and schema["function"].parameters.properties
+
+  for _, property in pairs(properties or {}) do
+    if type(property) == "table" then
+      if type(property.items) == "table" and property.items.tools_enum then
+        property.items.enum = names
+        property.items.tools_enum = nil
+      end
+      if property.agents_enum then
+        property.agents_enum = nil
+        if agents then
+          property.enum = agents
+        end
+      end
+    end
+  end
+end
+
 ---Add the tool's schema to the chat buffer
 ---@param self CodeCompanion.Chat.ToolRegistry The registry object
 ---@param opts { tool: table, id: string }
 ---@return nil
 local function add_schema(self, opts)
+  local tools_cfg = config.interactions.chat.tools or {}
+  local names = {}
+  for name, tool_cfg in pairs(tools_cfg) do
+    if name ~= "opts" and name ~= "groups" and type(tool_cfg) == "table" then
+      table.insert(names, name)
+    end
+  end
+  table.sort(names)
+
+  -- The agents a delegation tool may offer come from its own config, so that
+  -- the schema the model sees matches what the tool will actually accept
+  local agents
+  local tool_opts = opts.tool.opts
+  if type(tool_opts) == "table" and type(tool_opts.agents) == "table" and #tool_opts.agents > 0 then
+    agents = {}
+    for _, name in ipairs(tool_opts.agents) do
+      if type(name) == "string" and name ~= "" then
+        table.insert(agents, name)
+      end
+    end
+    if #agents == 0 then
+      agents = nil
+    end
+  end
+
+  expand_enums(opts.tool.schema, names, agents)
+
   self.schemas[opts.id] = opts.tool.schema
 end
 
@@ -148,6 +207,7 @@ function ToolRegistry:add_single_tool(tool, opts)
             adapter_tool = true,
           },
         },
+        opts = tool_config.opts,
       },
       id = id,
     })
@@ -160,7 +220,12 @@ function ToolRegistry:add_single_tool(tool, opts)
 
     add_context(self.chat, { id = id, visible = opts.visible })
     add_system_prompt(self.chat, { tool = resolved_tool, id = id })
-    add_schema(self, { tool = resolved_tool, id = id })
+    -- The resolved module carries no opts; the config does. Carry it across so
+    -- enum markers can be expanded from the configured lists.
+    add_schema(self, {
+      tool = vim.tbl_deep_extend("force", {}, resolved_tool, { opts = tool_config.opts }),
+      id = id,
+    })
     self.in_use[tool] = true
     self:add_tool_system_prompt()
   end

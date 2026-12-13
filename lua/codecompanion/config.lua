@@ -210,6 +210,30 @@ The user is working on a %s machine. Please respond with system specific command
           },
         },
         -- Tools
+        ["ask_agent"] = {
+          path = "interactions.chat.tools.builtin.ask_agent",
+          description = "Delegate a self-contained subtask to another LLM agent in a separate chat",
+          opts = {
+            -- The agents the LLM may delegate to, by adapter name. This is the
+            -- list offered in the tool schema, so an agent absent from it is
+            -- one the model will not know about. Defaults to the chat's own
+            -- adapter when left nil.
+            agents = nil, -- e.g. { "kimi-k3-high", "http-strata.cpp" }
+            -- The adapter the delegate runs on when the LLM doesn't choose.
+            -- The LLM can override it per call, within `agents`.
+            adapter = nil, -- e.g. "kimi-k3-high"
+            require_approval_before = true,
+            timeout = 300, -- Seconds to wait for the delegate before failing
+            -- Take focus when the delegate's window opens. When false the tab
+            -- is created but your current window keeps control, so you have to
+            -- switch to it to answer its approval prompts.
+            focus = false,
+            -- Whether a delegation may ask for the audit trail at all. When
+            -- false, `audit = true` on a tool call is ignored and the delegate's
+            -- answer comes back alone.
+            allow_audit = true,
+          },
+        },
         ["ask_questions"] = {
           path = "interactions.chat.tools.builtin.ask_questions",
           description = "Ask the user questions to clarify requirements or validate assumptions",

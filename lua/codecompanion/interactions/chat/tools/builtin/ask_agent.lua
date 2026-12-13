@@ -1,0 +1,651 @@
+local config = require("codecompanion.config")
+local config = require("codecompanion.config")
+local log = require("codecompanion.utils.log")
+
+local fmt = string.format
+
+local CONSTANTS = {
+  -- A chain of agents delegating to each other must not run forever
+  MAX_DEPTH = 3,
+  -- The parent only needs the answer, not a transcript
+  MAX_OUTPUT = 12000,
+  -- Seconds to wait for a delegate before giving up
+  DEFAULT_TIMEOUT = 300,
+  -- The audit trail is one line per call, in order. Capping it bounds what a
+  -- delegate that read a hundred files can put in the parent's context.
+  MAX_AUDIT_ENTRIES = 20,
+}
+
+---Build the task message the delegate receives
+---@param args { task: string, context?: string, tools?: string[] }
+---@return string
+local function build_message(args)
+  local message =
+    "You have been invoked to complete a single subtask by another agent. Work autonomously and don't ask questions. Answer with the result only; no preamble."
+  message = message .. fmt("\n\n## Task\n%s", args.task)
+  if args.context and args.context ~= "" then
+    message = message .. fmt("\n\n## Context\n%s", args.context)
+  end
+  if args.tools and #args.tools > 0 then
+    message = message
+      .. fmt(
+        "\n\n## Tools granted to you\n%s\nEach of your tool calls is shown to the user for approval, so state plainly what each is for.",
+        table.concat(args.tools, ", ")
+      )
+  else
+    message = message .. "\n\n## Tools granted to you\nNone. You have no tools; answer from the task and context alone."
+  end
+  return message
+end
+
+---The agents the LLM may delegate to. Taken from the tool's configured `agents`
+---list so the model is never offered an adapter the user didn't approve.
+---@param tool_opts table
+---@return string[]|nil
+local function configured_agents(tool_opts)
+  local agents = tool_opts and tool_opts.agents
+  if type(agents) ~= "table" or #agents == 0 then
+    return nil
+  end
+  local names = {}
+  for _, name in ipairs(agents) do
+    if type(name) == "string" and name ~= "" then
+      table.insert(names, name)
+    end
+  end
+  return #names > 0 and names or nil
+end
+
+---Does the user's config permit audit at all?
+---@param tool_opts table
+---@return boolean
+local function audit_permitted(tool_opts)
+  return not (tool_opts and tool_opts.allow_audit == false)
+end
+
+---The label the user approves. It must say that audit was requested, because
+---approving the call is what grants it. Kept short: format_summary truncates
+---the detail at 100 characters and escapes markdown, so no backticks and no
+---prose. The full task stays available through `gv`.
+---@param tool table The resolved tool, carrying `args` and `opts`
+---@return string
+local function cmd_string_label(tool)
+  local call_args = tool.args or {}
+  local call_opts = tool.opts or {}
+
+  -- The audit request comes first: it is the part of the call the user is
+  -- being asked to permit, and the label is truncated at 100 characters.
+  local summary
+  if call_args.audit == true then
+    summary = "audit requested, "
+  else
+    summary = ""
+  end
+
+  local adapter = call_args.adapter or call_opts.adapter
+  if not adapter or adapter == "" or adapter == "default" then
+    adapter = config.interactions.chat.adapter or "default"
+  end
+  summary = summary .. fmt("sub-agent %s", tostring(adapter))
+
+  local first_line = vim.trim(tostring(call_args.task or ""):match("^[^\n]*") or "")
+  if first_line ~= "" then
+    summary = summary .. ": " .. first_line
+  end
+
+  return summary
+end
+
+---@class CodeCompanion.Tool.AskAgent: CodeCompanion.Tools.Tool
+return {
+  name = "ask_agent",
+  kind = "execute",
+
+  system_prompt = [[Delegate a self-contained subtask to another LLM agent with ask_agent. The agent runs in its own chat, visible to the user in a split, and returns only its final answer. The task must make sense without this conversation - include every file path, snippet and constraint it needs.
+
+You decide what the agent may do: pass the tool names it needs in the `tools` argument. The user sees every tool call the agent makes and approves each one, so grant the narrowest set that lets the work finish. An agent with no tools can only reason over the task and context you give it. Wait for the answer, then continue. Don't delegate work that is trivial or depends on state you haven't passed along.
+
+The answer you get back is the agent's answer. Report it to the user.
+
+Set `audit = true` to also receive a record of the calls the agent made, each with its argument target, placed after the answer. The record is the least controlled part of the output: a delegate that ran a shell command can put a secret in it. The user decides, per call, whether you see it. When they withhold it the answer says so. Don't request audit for a subtask whose answer already tells you what you need.]],
+
+  schema = {
+    type = "function",
+    ["function"] = {
+      name = "ask_agent",
+      description = "Invoke another LLM agent to complete a subtask and return its answer. The agent runs in a separate, user-approval-gated chat.",
+      parameters = {
+        type = "object",
+        properties = {
+          task = {
+            type = "string",
+            description = "The self-contained task for the agent, written so it makes sense without this conversation.",
+          },
+          context = {
+            type = "string",
+            description = "Optional supporting context for the agent, such as a code excerpt or constraints.",
+          },
+          tools = {
+            type = "array",
+            items = { type = "string", tools_enum = true },
+            description = "The tools the agent is allowed to use, by name. Each call it makes is approved by the user. Omit for a reasoning-only agent.",
+          },
+          adapter = {
+            type = "string",
+            agents_enum = true,
+            description = "The agent to delegate to, by name. Pick from the listed agents. Omit to use the default agent.",
+          },
+          audit = {
+            type = "boolean",
+            description = "Ask the user for permission to see a record of the calls the agent made, after its answer. The record carries the argument targets, so it may contain secrets. Omit for the answer alone.",
+          },
+        },
+        required = { "task" },
+      },
+    },
+  },
+
+  cmds = {
+    ---@param self CodeCompanion.Tool.AskAgent
+    ---@param args table The arguments from the LLM's tool call
+    ---@param opts { input: any, output_cb: fun(msg: { status: "success"|"error", data: string }) }
+    ---@return nil
+    function(self, args, opts)
+      local api = vim.api
+      local cb = vim.schedule_wrap(opts.output_cb)
+
+      if not args or not args.task or vim.trim(args.task) == "" then
+        return cb({ status = "error", data = "No task provided for the ask_agent tool" })
+      end
+
+      -- opts flows from the tool's config through _resolve_and_prepare_tool,
+      -- so anything set under `opts` in the config lands here
+      local tool_opts = self.opts or {}
+
+      -- The depth is read from the delegation table, keyed by the chat this
+      -- tool is running in. It cannot come from opts: opts is assembled from
+      -- the shared config at execution time, and the parent's config mutation
+      -- is undone before the child resolves the tool. See delegation.lua.
+      local delegation = require("codecompanion.interactions.chat.delegation")
+      local depth = delegation.depth(self.opts and self.opts._chat_bufnr or 0)
+      if depth >= CONSTANTS.MAX_DEPTH then
+        return cb({
+          status = "error",
+          data = fmt("Delegation depth limit of %d reached; answer the subtask yourself", CONSTANTS.MAX_DEPTH),
+        })
+      end
+
+      -- "default" is what an LLM reaches for when it doesn't know the adapter
+      -- names, and it isn't a registered one. Treat it as "no preference" and
+      -- fall through to the tool's configured adapter, then the chat's.
+      local adapter_name = args.adapter
+      if not adapter_name or adapter_name == "" or adapter_name == "default" then
+        adapter_name = tool_opts.adapter or config.interactions.chat.adapter
+      end
+
+      -- Enforce the configured agent list here as well as in the schema. The
+      -- enum steers the model; this is what actually stops it.
+      local allowed = configured_agents(tool_opts)
+      if allowed then
+        local known = {}
+        for _, name in ipairs(allowed) do
+          known[name] = true
+        end
+        if adapter_name and not known[adapter_name] then
+          return cb({
+            status = "error",
+            data = fmt(
+              "`%s` is not an available agent. Available agents: %s",
+              tostring(adapter_name),
+              table.concat(allowed, ", ")
+            ),
+          })
+        end
+        -- No choice was made, so take the first configured agent
+        if not adapter_name or adapter_name == "" or adapter_name == "default" then
+          adapter_name = allowed[1]
+        end
+      end
+
+      if not adapter_name then
+        return cb({
+          status = "error",
+          data = "No adapter specified: set opts.adapter on the ask_agent tool, or pass the adapter argument",
+        })
+      end
+
+      local ok, resolved = pcall(require("codecompanion.adapters").resolve, adapter_name)
+      if not ok or not resolved then
+        local names = allowed or vim.tbl_keys((config.adapters or {}).http or {})
+        table.sort(names)
+        return cb({
+          status = "error",
+          data = fmt(
+            "Couldn't resolve the agent `%s`. Available agents: %s",
+            tostring(adapter_name),
+            table.concat(names, ", ")
+          ),
+        })
+      end
+
+      local settled = false
+      local child
+      local watchdog
+      local approval_group
+
+      ---@param status "success"|"error"
+      ---@param content string
+      local function finish(status, content)
+        if settled then
+          return
+        end
+        settled = true
+        if watchdog then
+          pcall(vim.fn.timer_stop, watchdog)
+        end
+        if approval_group then
+          pcall(api.nvim_del_augroup_by_name, "CodeCompanionAskAgentApproval:" .. child.bufnr)
+        end
+        if child and api.nvim_buf_is_valid(child.bufnr) then
+          -- Defer: the child's builder has a vim.schedule'd fold callback that
+          -- still holds the buffer, and closing it now makes that parse fail
+          vim.schedule(function()
+            if api.nvim_buf_is_valid(child.bufnr) then
+              pcall(function()
+                child:close()
+              end)
+            end
+          end)
+        end
+        if status == "success" then
+          if #content > CONSTANTS.MAX_OUTPUT then
+            content = content:sub(1, CONSTANTS.MAX_OUTPUT) .. "\n[output truncated]"
+          end
+          content = fmt("Answer from the `%s` agent:\n\n%s", adapter_name, content)
+        end
+        cb({ status = status, data = content })
+      end
+
+      -- The parent agent decides what the child may do. Reject unknown names
+      -- rather than dropping them: a silently dropped tool leaves the model
+      -- believing the child can do something it can't. ask_agent itself is
+      -- excluded so the child can't delegate the question straight back.
+      local requested = (type(args.tools) == "table" and args.tools) or tool_opts.tools or {}
+      local granted = {}
+      local unknown = {}
+      for _, name in ipairs(requested) do
+        if name == "ask_agent" then
+          table.insert(granted, name)
+        elseif config.interactions.chat.tools[name] then
+          table.insert(granted, name)
+        else
+          table.insert(unknown, tostring(name))
+        end
+      end
+
+      if #unknown > 0 then
+        local available = {}
+        for name, tool_cfg in pairs(config.interactions.chat.tools or {}) do
+          if name ~= "opts" and name ~= "groups" and type(tool_cfg) == "table" then
+            table.insert(available, name)
+          end
+        end
+        table.sort(available)
+        return cb({
+          status = "error",
+          data = fmt(
+            "Unknown tool%s: %s. Available tools: %s",
+            #unknown > 1 and "s" or "",
+            table.concat(unknown, ", "),
+            table.concat(available, ", ")
+          ),
+        })
+      end
+
+      -- The delegate's answer is its last LLM message carrying no tool calls.
+      -- Reading it from the message history rather than from buffer writes
+      -- avoids picking up the approval prompt and tool chrome.
+      local function read_answer(chat_obj)
+        for i = #chat_obj.messages, 1, -1 do
+          local msg = chat_obj.messages[i]
+          if msg.role == config.constants.LLM_ROLE and not (msg.tools and msg.tools.calls) then
+            local content = vim.trim(msg.content or "")
+            if content ~= "" then
+              return content
+            end
+          end
+        end
+      end
+
+      -- Collect what the delegate actually did. Each tool call in its history
+      -- becomes one entry, deduplicated by call id so a streamed call that
+      -- arrives across several messages counts once. The arguments are kept:
+      -- "read_file" alone doesn't say which file was read.
+      local seen = {}
+      local function read_tool_calls(chat_obj)
+        local calls = {}
+        for _, msg in ipairs(chat_obj.messages) do
+          for _, call in ipairs((msg.tools and msg.tools.calls) or {}) do
+            local id = call.id or call.call_id
+            if not (id and seen[id]) then
+              if id then
+                seen[id] = true
+              end
+              local fn = call["function"] or {}
+              table.insert(calls, {
+                name = fn.name or call.name or "unknown",
+                arguments = fn.arguments,
+              })
+            end
+          end
+        end
+        return calls
+      end
+
+      -- Pull the one field that identifies the target of a call. Tools differ,
+      -- so this is a best-effort pick from the argument keys that matter.
+      local TARGET_KEYS = {
+        filepath = true,
+        path = true,
+        file = true,
+        query = true,
+        cmd = true,
+        command = true,
+        url = true,
+        pattern = true,
+        search = true,
+      }
+
+      ---@param arguments string|nil
+      ---@return string|nil
+      local function target_from(arguments)
+        if type(arguments) ~= "string" or arguments == "" then
+          return nil
+        end
+        local ok, decoded = pcall(vim.json.decode, arguments)
+        if not ok or type(decoded) ~= "table" then
+          return nil
+        end
+        for key, value in pairs(decoded) do
+          if TARGET_KEYS[key] and type(value) == "string" and value ~= "" then
+            -- Keep it to one line and short enough for the caller to read
+            local first_line = vim.trim(value:match("^[^\n]*") or value)
+            if #first_line > 120 then
+              first_line = first_line:sub(1, 117) .. "..."
+            end
+            return first_line
+          end
+        end
+        return nil
+      end
+
+      ---Render the audit trail: one line per call, in the order made
+      ---@param calls { name: string, arguments: string|nil }[]
+      ---@return string
+      local function build_audit(calls)
+        if #calls == 0 then
+          return "The agent made no tool calls."
+        end
+
+        local shown = #calls
+        local omitted = 0
+        if #calls > CONSTANTS.MAX_AUDIT_ENTRIES then
+          shown = CONSTANTS.MAX_AUDIT_ENTRIES
+          omitted = #calls - shown
+        end
+
+        local lines = {}
+        for index = 1, shown do
+          local call = calls[index]
+          local line = fmt("- %s", call.name)
+          local target = target_from(call.arguments)
+          if target then
+            line = line .. fmt(" %s", target)
+          end
+          table.insert(lines, line)
+        end
+
+        return fmt(
+          "Audit trail of the agent's calls (%d shown of %d):\n%s",
+          shown,
+          #calls,
+          table.concat(lines, "\n")
+            .. (omitted > 0 and fmt("\n- ... and %d more", omitted) or "")
+        )
+      end
+
+      -- The audit is one parameter of the tool call, so it needs no second
+      -- prompt. The user approves the call knowing the audit is in it, or
+      -- rejects the call.
+      local wants_audit = args.audit == true and audit_permitted(tool_opts)
+
+      ---Hand the answer to the parent, with the audit trail behind it when the
+      ---parent asked for one
+      ---@param answer string
+      ---@param calls { name: string, arguments: string|nil }[]
+      local function deliver(answer, calls)
+        if not wants_audit then
+          return finish("success", answer)
+        end
+        return finish("success", fmt("%s\n\n%s", answer, build_audit(calls)))
+      end
+
+      -- Register the child's depth before the chat is built. Chat.new creates
+      -- the buffer and loads the tools, and a delegate that delegates again
+      -- reads its depth back from this table. The key is the child's buffer,
+      -- which does not exist yet, so the parent's own depth is used to derive
+      -- the child's and stored under a placeholder that is rebound below.
+      local parent_bufnr = self.opts and self.opts._chat_bufnr or 0
+      local child_depth = depth + 1
+
+      child = require("codecompanion.interactions.chat").new({
+        adapter = resolved,
+        -- Inherit the caller's buffer context so the delegate sees the same
+        -- editor state the parent was working against
+        buffer_context = (self.opts and self.opts.buffer_context)
+          or require("codecompanion.utils.context").get(api.nvim_get_current_buf()),
+        tools = granted,
+        mcp_servers = "none",
+        -- Created hidden. Opening a window inside the parent's tool execution
+        -- is what deadlocked things, so the child is shown on demand instead -
+        -- see the ToolApprovalRequested hook below.
+        hidden = true,
+        -- Every tool call in the delegate is put to the user
+        approval_mode = tool_opts.approval_mode or "ask",
+        title = fmt("Delegated task (depth %d): %s", depth + 1, args.task:sub(1, 48)),
+        callbacks = {
+          on_completed = function(chat_obj, meta)
+            if meta and meta.error then
+              return finish("error", fmt("The `%s` agent failed: %s", adapter_name, meta.error))
+            end
+            local answer = read_answer(chat_obj)
+            if not answer then
+              return finish("error", fmt("The `%s` agent returned no output", adapter_name))
+            end
+            return deliver(answer, read_tool_calls(chat_obj))
+          end,
+          -- Chat:done returns early when the child's status is empty - which is
+          -- what a cancelled request leaves behind - so on_completed never runs
+          -- and the tool would hang. Settle it here instead.
+          on_cancelled = function(chat_obj)
+            local answer = read_answer(chat_obj)
+            local calls = read_tool_calls(chat_obj)
+            if answer then
+              return deliver(answer, calls)
+            end
+            return finish(
+              "error",
+              fmt(
+                "The `%s` agent was cancelled before it answered.%s",
+                adapter_name,
+                wants_audit and ("\n\n" .. build_audit(calls)) or ""
+              )
+            )
+          end,
+        },
+      })
+
+      if not child then
+        return cb({ status = "error", data = fmt("Couldn't create a chat for the `%s` adapter", adapter_name) })
+      end
+
+      -- Now the child's buffer exists, so bind its depth to it. This happens
+      -- after Chat.new because the buffer id is allocated inside it. The tool
+      -- reads the depth when it executes, which is strictly later, so the
+      -- ordering is safe.
+      delegation.set(child.bufnr, child_depth, parent_bufnr)
+
+      -- Show the delegate the moment it asks the user for anything. Deferring
+      -- keeps the window work out of the orchestrator's call stack.
+      --
+      -- shared.ui.open splits relative to the current window, so calling it
+      -- from the parent's context would displace the parent. Open the child in
+      -- its own new tab instead: the parent's window and position are left
+      -- exactly as they were, and the child gets the focus it needs for the
+      -- approval prompt.
+      local shown = false
+      local function show()
+        if shown then
+          return
+        end
+        shown = true
+        vim.schedule(function()
+          if settled or not api.nvim_buf_is_valid(child.bufnr) then
+            return
+          end
+          if child.ui:is_visible() then
+            if tool_opts.focus ~= false then
+              api.nvim_set_current_win(child.ui.winnr)
+            end
+            return
+          end
+
+          local ok, err = pcall(function()
+            vim.cmd("tabnew")
+            local winnr = api.nvim_get_current_win()
+            api.nvim_win_set_buf(winnr, child.bufnr)
+            api.nvim_set_option_value("filetype", "codecompanion", { buf = child.bufnr })
+
+            child.ui.winnr = winnr
+
+            -- Hand control to the delegate only when asked. The approval
+            -- keymaps live on its buffers, so with focus off the user has to
+            -- switch to the tab themselves to answer.
+            if tool_opts.focus ~= false then
+              api.nvim_set_current_win(winnr)
+            end
+          end)
+
+          if not ok then
+            log:debug("[ask_agent] Couldn't show the delegate: %s", err)
+          end
+        end)
+      end
+
+      -- The orchestrator fires ToolApprovalRequested just before it presents the
+      -- choices in the chat buffer, which is the point at which the user must
+      -- be able to see and answer them.
+      local approval_group = api.nvim_create_augroup("CodeCompanionAskAgentApproval:" .. child.bufnr, { clear = true })
+      api.nvim_create_autocmd("User", {
+        group = approval_group,
+        pattern = "CodeCompanionToolApprovalRequested",
+        callback = function(event)
+          if event.data and event.data.bufnr == child.bufnr then
+            show()
+          end
+        end,
+      })
+
+      -- A hung adapter must not pin the parent chat forever. The timer is
+      -- stopped by finish().
+      --
+      -- The clock measures the model, not the user. When the delegate is
+      -- sitting on an approval prompt, the elapsed time is the user's
+      -- keypress time, so the deadline is pushed forward rather than spent.
+      -- Checking once at fire time would fail a delegate whose prompt had only
+      -- just been answered.
+      local timeout = (tool_opts.timeout or CONSTANTS.DEFAULT_TIMEOUT) * 1000
+      local deadline = vim.uv.now() + timeout
+      local function approval_pending()
+        if not child or not api.nvim_buf_is_valid(child.bufnr) then
+          return false
+        end
+        for _, line in ipairs(api.nvim_buf_get_lines(child.bufnr, 0, -1, false)) do
+          if line:find("Approval Required") then
+            return true
+          end
+        end
+        return false
+      end
+      watchdog = vim.fn.timer_start(timeout, function()
+        if settled then
+          return
+        end
+        if approval_pending() then
+          -- Re-arm rather than settle: the user still needs to answer
+          deadline = vim.uv.now() + timeout
+          watchdog = vim.fn.timer_start(timeout, watchdog)
+          return
+        end
+        local remaining = deadline - vim.uv.now()
+        if remaining > 0 then
+          -- Re-arm for the time still owed, so a delegate that finished its
+          -- prompt is not failed early
+          watchdog = vim.fn.timer_start(remaining, watchdog)
+          return
+        end
+        return finish(
+          "error",
+          fmt(
+            "The `%s` agent did not respond within %d seconds",
+            adapter_name,
+            tool_opts.timeout or CONSTANTS.DEFAULT_TIMEOUT
+          )
+        )
+      end)
+
+      child:add_message({
+        role = config.constants.USER_ROLE,
+        content = build_message(vim.tbl_extend("force", {}, args, { tools = granted })),
+      })
+
+      child:submit({ auto_submit = true })
+    end,
+  },
+
+  output = {
+    ---What the user is approving. Kept short: format_summary truncates the
+    ---whole detail at 100 characters and escapes markdown, so a long task
+    ---would bury the part that matters. The full task stays in `gv`.
+    ---@param self CodeCompanion.Tool.AskAgent
+    ---@param meta { tools: CodeCompanion.Tools }
+    ---@return string
+    cmd_string = function(self, meta)
+      return cmd_string_label(self)
+    end,
+
+    ---Emit the delegate's answer. The runner delivers it through output_cb,
+    ---which advances the orchestrator, but the chat only learns of it here.
+    ---@param self CodeCompanion.Tool.AskAgent
+    ---@param stdout table The data returned from the tool
+    ---@param meta { tools: CodeCompanion.Tools, cmd: table }
+    success = function(self, stdout, meta)
+      local content = vim.trim(vim.iter(stdout or {}):flatten():join("\n"))
+      if content == "" then
+        return meta.tools.chat:add_tool_output(self, {
+          content = "The agent completed but returned no answer",
+        })
+      end
+      return meta.tools.chat:add_tool_output(self, { content = content })
+    end,
+
+    ---@param self CodeCompanion.Tool.AskAgent
+    ---@param stderr table The error output from the tool
+    ---@param meta { tools: CodeCompanion.Tools, cmd: table }
+    error = function(self, stderr, meta)
+      meta.tools.chat:add_tool_output(self, {
+        content = vim.iter(stderr or {}):flatten():join("\n"),
+      })
+    end,
+  },
+}
