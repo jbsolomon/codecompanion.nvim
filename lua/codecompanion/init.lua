@@ -1,4 +1,5 @@
 local _extensions = require("codecompanion._extensions")
+local buffer_trace = require("codecompanion.utils.buffer_trace")
 local config = require("codecompanion.config")
 local log = require("codecompanion.utils.log")
 local markdown = require("codecompanion.utils.markdown")
@@ -597,7 +598,7 @@ CodeCompanion.setup = function(opts)
     handlers = {
       {
         type = "notify",
-        level = vim.log.levels.WARN,
+        level = vim.log.levels[config.opts.notify_level or "WARN"],
       },
       {
         type = "file",
@@ -606,6 +607,8 @@ CodeCompanion.setup = function(opts)
       },
     },
   }))
+
+  buffer_trace.setup()
 
   -- Setup extensions
   for name, schema in pairs(config.extensions) do

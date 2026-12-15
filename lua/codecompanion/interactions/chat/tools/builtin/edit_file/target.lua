@@ -1,5 +1,6 @@
 local approvals = require("codecompanion.interactions.chat.tools.approvals")
 local buf_utils = require("codecompanion.utils.buffers")
+local buffer_trace = require("codecompanion.utils.buffer_trace")
 local diff = require("codecompanion.interactions.chat.tools.builtin.helpers.diff")
 local file_utils = require("codecompanion.utils.files")
 local log = require("codecompanion.utils.log")
@@ -91,7 +92,7 @@ local function save_buffer(opts)
   local was_modified = vim.bo[bufnr].modified
   local set_ok, set_err = pcall(api.nvim_buf_set_lines, bufnr, 0, -1, false, opts.lines)
   if not set_ok then
-    log:error("[Edit File Tool] Could not change buffer %d: %s", bufnr, set_err)
+    buffer_trace.report("replace lines in buffer", bufnr, tostring(set_err))
     return { error = "the buffer could not be changed. It may not be modifiable" }
   end
 
@@ -99,7 +100,7 @@ local function save_buffer(opts)
     vim.cmd("silent write")
   end)
   if not write_ok then
-    log:error("[Edit File Tool] Could not save buffer %d: %s", bufnr, write_err)
+    buffer_trace.report("save buffer", bufnr, tostring(write_err))
     api.nvim_buf_set_lines(bufnr, 0, -1, false, opts.original_lines)
     vim.bo[bufnr].modified = was_modified
     return { error = "the buffer could not be saved. It may be read-only" }
@@ -124,14 +125,20 @@ local function read_from_buffer(bufnr)
     ft = vim.bo[bufnr].filetype,
     path = path,
     write = function(content)
-      if not vim.deep_equal(api.nvim_buf_get_lines(bufnr, 0, -1, false), original_lines) then
-        return { error = "the buffer changed after the edit was proposed. Read it again and retry" }
-      end
-
-      return save_buffer({
+      return buffer_trace.guard({
+        operation = "re-read buffer before editing",
         bufnr = bufnr,
-        lines = vim.split(content, "\n", { plain = true }),
-        original_lines = original_lines,
+        run = function()
+          if not vim.deep_equal(api.nvim_buf_get_lines(bufnr, 0, -1, false), original_lines) then
+            return { error = "the buffer changed after the edit was proposed. Read it again and retry" }
+          end
+
+          return save_buffer({
+            bufnr = bufnr,
+            lines = vim.split(content, "\n", { plain = true }),
+            original_lines = original_lines,
+          })
+        end,
       })
     end,
   }

@@ -1626,7 +1626,12 @@ The user is working on a %s machine. Please respond with system specific command
   -- GENERAL OPTIONS ----------------------------------------------------------
   opts = {
     log_level = "ERROR", -- TRACE|DEBUG|ERROR|WARN|INFO
+    notify_level = "WARN", -- The level notifications are shown at: TRACE|DEBUG|INFO|WARN|ERROR|OFF
     language = "English", -- The language used for LLM responses
+
+    -- Record what spawns and wipes every buffer. Off because each event costs a
+    -- debug.traceback(). See DEFECT-report-invalid-buffer-id.md
+    trace_buffers = false,
 
     per_project_config = {
       enabled = true, -- Enable per-project configuration?
