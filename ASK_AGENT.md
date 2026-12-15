@@ -328,6 +328,11 @@ appears **after** the answer, never before. It exists only when the parent
 passed `audit = true` on the tool call, and only when the user let that call
 through. See §3.4.
 
+The one call left out is `submit_answer`. Its argument is the answer itself,
+which is already the first part of the output, so listing it would send the
+answer twice and take half the 25K budget before any other call was read. The
+count in the header is the number of calls rendered.
+
 ---
 
 ## 5. Tests

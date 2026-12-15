@@ -444,6 +444,25 @@ T["Chat"]["can load default tools"] = function()
   )
 end
 
+T["Chat"]["submit_answer is registered whatever tools the chat was granted"] = function()
+  -- ask_agent forces submit_answer onto a delegate it may have granted no tools,
+  -- and the "none" branch returns before the granted tools are added. Registering
+  -- first is what keeps the tool executable when that happens.
+  local in_use = child.lua([[
+    _G.chat = require("codecompanion.interactions.chat").new({
+      adapter = "test_adapter",
+      buffer_context = { bufnr = 1, filetype = "lua" },
+      hidden = true,
+      tools = "none",
+      forced_tools = { "submit_answer" },
+    })
+
+    return vim.tbl_keys(_G.chat.tool_registry.in_use)
+  ]])
+
+  h.expect_tbl_contains("submit_answer", in_use)
+end
+
 T["Chat"]["ftplugin window options override plugin defaults"] = function()
   -- This test verifies that user's after/ftplugin/codecompanion.lua can override
   -- the plugin's default window options. This ensures setting filetype

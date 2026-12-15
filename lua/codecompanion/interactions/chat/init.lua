@@ -29,6 +29,8 @@
 ---@field parsers { markdown: vim.treesitter.LanguageTree, yaml?: vim.treesitter.LanguageTree } Tree-sitter parsers attached to the chat buffer
 ---@field session_id string An identifier for the life of the chat buffer (designed for external use)
 ---@field settings? table The settings that are used in the adapter of the chat buffer
+---@field submitted_answers? table<string, string> Answers a delegated agent delivered through submit_answer, keyed by the label the caller gave the task
+---@field submitted_answer_key? string The label this chat's answers are stored under
 ---@field subagents table<string, CodeCompanion.Chat.ACPSubagent> ACP subagents by their session ID
 ---@field subscribers table The subscribers to the chat buffer
 ---@field title? string The title of the chat buffer
@@ -69,6 +71,7 @@
 ---@field title? string The title of the chat buffer
 ---@field tokens? number|table Total tokens spent in the chat buffer so far
 ---@field tools? table<string> List of tools to preload in the chat buffer
+---@field forced_tools? table<string> List of tools to preload even when `tools` is "none"
 ---@field intro_message? string The welcome message that is displayed in the chat buffer
 ---@field window_opts? table Window configuration options for the chat buffer
 ---@field approval_mode? CodeCompanion.Tools.ApprovalMode How tool calls are approved
@@ -533,6 +536,9 @@ end
 ---@param args CodeCompanion.ChatArgs
 ---@return nil
 local function load_tools(chat, args)
+  for _, tool_name in pairs(args.forced_tools or {}) do
+    chat.tool_registry:add(tool_name)
+  end
   if args.tools == "none" then
     return
   end
@@ -720,6 +726,10 @@ function Chat.new(args)
   load_skills(self, args)
   start_mcp_for_chat(self, args)
   register_callbacks(self, args)
+
+  -- The submit_answer tool writes the delegate's answer under this key, so that
+  -- a chat answering several delegations cannot have them overwrite each other
+  self.submitted_answer_key = args.submitted_answer_key
 
   self:dispatch("on_created")
   backfill_estimated_tokens(self.messages)

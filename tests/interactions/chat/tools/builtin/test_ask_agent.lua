@@ -28,19 +28,25 @@ local T = new_set({
             response = {
               parse_chat = function(self, args)
                 local raw = type(args.data) == "table" and args.data.body or args.data
-                return { status = "success", output = { role = "assistant", content = "Delegate answer" } }
+                return {
+                  status = "success",
+                  output = { role = "assistant", content = _G.streamed_text or "Delegate answer" },
+                }
               end,
             },
             tools = {
               format_tool_calls = function(self, tools)
                 return tools
               end,
+              -- Visible, as a real adapter's tool output is in `chat.messages`.
+              -- The buffer hides it through opts; ask_agent reads the message
+              -- table, and an invisible one would leave it unable to see that
+              -- the delegate had already made a tool call.
               output_response = function(self, tool_call, output)
                 return {
                   role = "tool",
                   tools = { call_id = tool_call.id },
                   content = output,
-                  opts = { visible = false },
                 }
               end,
             },
@@ -91,7 +97,7 @@ local T = new_set({
             return {
               send = function(_, payload, opts)
                 vim.schedule(function()
-                  opts.on_chunk("Delegate answer")
+                  opts.on_chunk(_G.streamed_text or "Delegate answer")
                   opts.on_done(nil)
                 end)
                 return { id = "mock", cancel = function() end, status = function() return "success" end }
@@ -120,15 +126,30 @@ local T = new_set({
         _G.inject_calls = nil
         _G.injected = false
 
+        -- The delegate answers through submit_answer, exactly as a real one
+        -- does. The answer is stored on the chat under the key ask_agent gave it.
+        _G.answer_delegate = function(chat_obj)
+          local tool = require("codecompanion.interactions.chat.tools.builtin.submit_answer")
+          local tools = require("codecompanion.interactions.chat.tools").new({ bufnr = chat_obj.bufnr })
+          tools.chat = chat_obj
+          tool.cmds[1](tools, { answer = "Delegate answer" }, { output_cb = function() end })
+        end
+
         local real_new = chat_module.new
         chat_module.new = function(opts)
           local instance = real_new(opts)
           if instance and opts and opts.title and opts.title:find("Delegated task") then
             local real_done = instance.done
             instance.done = function(self, ...)
-              if not _G.injected and _G.inject_calls then
-                _G.injected = true
-                _G.inject_calls(self)
+              -- Keyed by chat, because a case may run two delegations at once
+              if not self.injected then
+                self.injected = true
+                if _G.inject_calls then
+                  _G.inject_calls(self)
+                end
+                if _G.answer_delegate then
+                  _G.answer_delegate(self)
+                end
               end
               return real_done(self, ...)
             end
@@ -200,6 +221,68 @@ T["returns the audit trail after the answer when audit is requested"] = function
   h.is_true(audit_at > answer_at)
 end
 
+T["the audit trail DOES NOT repeat the answer the delegate submitted"] = function()
+  -- submit_answer's argument is the whole answer, and the answer is already at
+  -- the front of the payload. Recorded in the trail as well, it is sent twice
+  -- and eats half the 25K output budget before any of the real trail is read.
+  child.lua([[
+    _G.result = nil
+    _G.answer = "SENTINEL " .. string.rep("x", 3000)
+    _G.inject_calls = function(chat_obj)
+      table.insert(chat_obj.messages, {
+        role = "assistant",
+        tools = {
+          calls = {
+            {
+              id = "call_1",
+              ["function"] = {
+                name = "read_file",
+                arguments = '{"filepath": "/tmp/secret.txt"}',
+              },
+            },
+            {
+              id = "call_2",
+              ["function"] = {
+                name = "submit_answer",
+                arguments = vim.json.encode({ answer = _G.answer }),
+              },
+            },
+          },
+        },
+      })
+    end
+    _G.answer_delegate = function(chat_obj)
+      local tool = require("codecompanion.interactions.chat.tools.builtin.submit_answer")
+      local tools = require("codecompanion.interactions.chat.tools").new({ bufnr = chat_obj.bufnr })
+      tools.chat = chat_obj
+      tool.cmds[1](tools, { answer = _G.answer }, { output_cb = function() end })
+    end
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "test_adapter" } },
+      { task = "Summarise the repo", audit = true },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  local result = child.lua_get("_G.result")
+  h.expect_truthy(result)
+  h.eq("success", result.status)
+
+  local sentinels = 0
+  for _ in result.data:gmatch("SENTINEL") do
+    sentinels = sentinels + 1
+  end
+  h.eq(1, sentinels)
+
+  -- The other call is still audited, and the header counts the calls that were
+  -- actually rendered rather than the calls that were made
+  h.expect_contains("- read_file", result.data)
+  h.expect_contains("Audit trail of the agent's 1 calls", result.data)
+end
+
 T["the approval label says audit was requested"] = function()
   local label = child.lua_get([[
     require("codecompanion.interactions.chat.tools.builtin.ask_agent").output.cmd_string({
@@ -243,6 +326,160 @@ T["allow_audit = false suppresses the audit trail"] = function()
   h.eq("success", result.status)
   h.expect_contains("Delegate answer", result.data)
   h.expect_not_contains("read_file", result.data)
+end
+
+T["DOES NOT take a progress note that came BEFORE the last tool call"] = function()
+  -- The bug this pins down: reading the delegate's history instead of its
+  -- submitted answer meant a delegate stopped mid-work reported its last
+  -- progress note as though it were the finished report. A note written before
+  -- a tool call is work in progress, so the fallback must skip it.
+  child.lua([[
+    _G.result = nil
+    _G.streamed_text = ""
+    _G.inject_calls = function(chat_obj)
+      table.insert(chat_obj.messages, {
+        role = "assistant",
+        content = "Checking whether any expert kernel covers that.",
+      })
+      _G.with_tool_call(chat_obj)
+    end
+    _G.answer_delegate = nil
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "test_adapter" } },
+      { task = "Summarise the repo" },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  local result = child.lua_get("_G.result")
+  h.expect_truthy(result)
+  h.eq("error", result.status)
+  h.expect_not_contains("Checking whether any expert kernel covers that.", result.data)
+  h.expect_contains("returned no output", result.data)
+end
+
+T["takes the final message of a delegate that never submitted"] = function()
+  -- A delegate that did the work and stopped without calling submit_answer
+  -- still has its conclusion in the history. Losing it costs the whole run.
+  child.lua([[
+    _G.result = nil
+    _G.streamed_text = "Every expert kernel is type 30. None covers BF16."
+    _G.inject_calls = function(chat_obj) _G.with_tool_call(chat_obj) end
+    _G.answer_delegate = nil
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "test_adapter" } },
+      { task = "Summarise the repo" },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  local result = child.lua_get("_G.result")
+  h.expect_truthy(result)
+  h.eq("success", result.status)
+  h.expect_contains("Every expert kernel is type 30.", result.data)
+  h.expect_contains("it did not call submit_answer", result.data)
+end
+
+T["keys each delegate's answer by its label, so one cannot take another's"] = function()
+  -- Two delegations running at once must each get their own answer back. A
+  -- single shared answer slot would hand both of them the same text.
+  child.lua([[
+    _G.results = {}
+    _G.injected = false
+    _G.inject_calls = function() end
+    _G.answer_delegate = function(chat_obj)
+      local tool = require("codecompanion.interactions.chat.tools.builtin.submit_answer")
+      local tools = require("codecompanion.interactions.chat.tools").new({ bufnr = chat_obj.bufnr })
+      tools.chat = chat_obj
+      tool.cmds[1](tools, { answer = "Answer for " .. chat_obj.submitted_answer_key }, {
+        output_cb = function() end,
+      })
+    end
+
+    local ask_agent = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    for _, label in ipairs({ "kernel-survey", "build-log" }) do
+      ask_agent.cmds[1](
+        { opts = { adapter = "test_adapter" } },
+        { task = "do it", label = label },
+        { output_cb = function(msg) table.insert(_G.results, msg) end }
+      )
+    end
+    vim.wait(3000, function() return #_G.results == 2 end, 20)
+  ]])
+
+  local results = child.lua_get("_G.results")
+  h.eq(2, #results)
+
+  local answer_for_kernel, answer_for_build_log
+  for _, result in ipairs(results) do
+    if result.data:find("kernel%-survey", 1, false) then
+      answer_for_kernel = result.data
+    elseif result.data:find("build%-log", 1, false) then
+      answer_for_build_log = result.data
+    end
+  end
+
+  h.expect_truthy(answer_for_kernel)
+  h.expect_truthy(answer_for_build_log)
+  h.expect_contains("Answer for kernel-survey", answer_for_kernel)
+  h.expect_not_contains("build-log", answer_for_kernel)
+end
+
+T["keys each delegate's answer by its tool call when no label is given"] = function()
+  -- The label is for a reader. Without one, the call id is the only thing that
+  -- separates two answers, so two unlabelled delegations must not collide.
+  child.lua([[
+    _G.results = {}
+    _G.injected = false
+    _G.inject_calls = function() end
+    _G.answer_delegate = function(chat_obj)
+      local tool = require("codecompanion.interactions.chat.tools.builtin.submit_answer")
+      local tools = require("codecompanion.interactions.chat.tools").new({ bufnr = chat_obj.bufnr })
+      tools.chat = chat_obj
+      tool.cmds[1](tools, { answer = "Answer from " .. chat_obj.submitted_answer_key }, {
+        output_cb = function() end,
+      })
+    end
+
+    local ask_agent = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    local function make_call(id)
+      return {
+        ["function"] = { name = "ask_agent", arguments = '{"task": "do it"}' },
+        id = id,
+        type = "function",
+      }
+    end
+
+    for _, id in ipairs({ "call-one", "call-two" }) do
+      local tool = { opts = { adapter = "test_adapter" }, function_call = make_call(id) }
+      ask_agent.cmds[1](tool, { task = "do it" }, {
+        output_cb = function(msg) table.insert(_G.results, msg) end,
+      })
+    end
+    vim.wait(3000, function() return #_G.results == 2 end, 20)
+  ]])
+
+  local results = child.lua_get("_G.results")
+  h.eq(2, #results)
+
+  local first_key, second_key
+  for _, result in ipairs(results) do
+    local key = result.data:match("Answer from ([^\n]+)$")
+    if key == "call-one" then
+      first_key = key
+    elseif key == "call-two" then
+      second_key = key
+    end
+  end
+
+  h.expect_truthy(first_key)
+  h.expect_truthy(second_key)
 end
 
 T["reports an error when no task is given"] = function()
@@ -393,6 +630,52 @@ T["writes the answer into the chat when run through the orchestrator"] = functio
 
   h.expect_truthy(tool_message)
   h.expect_contains("Delegate answer", tool_message.content)
+end
+
+T["the agent loop stops a delegate that HAS submitted its answer"] = function()
+  child.lua([[
+    _G.answer_delegate(chat)
+
+    local agent_loop = require("codecompanion.interactions.chat.agent_loop")
+    _G.finished = false
+    _G.sent_back = false
+    local real_finish, real_submit = chat.finish, chat.submit
+    chat.finish = function(self)
+      _G.finished = true
+    end
+    chat.submit = function(self)
+      _G.sent_back = true
+    end
+
+    agent_loop.after_tools({ chat = chat })
+    vim.wait(500, function() return _G.finished or _G.sent_back end, 20)
+    chat.finish, chat.submit = real_finish, real_submit
+  ]])
+
+  h.is_true(child.lua_get("_G.finished"))
+  h.is_false(child.lua_get("_G.sent_back"))
+end
+
+T["the agent loop sends the output back to a delegate that has NOT submitted"] = function()
+  child.lua([[
+    local agent_loop = require("codecompanion.interactions.chat.agent_loop")
+    _G.finished = false
+    _G.sent_back = false
+    local real_finish, real_submit = chat.finish, chat.submit
+    chat.finish = function(self)
+      _G.finished = true
+    end
+    chat.submit = function(self)
+      _G.sent_back = true
+    end
+
+    agent_loop.after_tools({ chat = chat })
+    vim.wait(500, function() return _G.finished or _G.sent_back end, 20)
+    chat.finish, chat.submit = real_finish, real_submit
+  ]])
+
+  h.is_true(child.lua_get("_G.sent_back"))
+  h.is_false(child.lua_get("_G.finished"))
 end
 
 T["the tool schema requires a task"] = function()

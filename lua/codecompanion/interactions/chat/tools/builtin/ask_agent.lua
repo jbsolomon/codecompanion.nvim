@@ -1,4 +1,4 @@
-local config = require("codecompanion.config")
+local adapter_utils = require("codecompanion.adapters.utils")
 local config = require("codecompanion.config")
 local log = require("codecompanion.utils.log")
 
@@ -40,8 +40,8 @@ local function build_message(args)
   -- though they were the deliverable, and the last of them is what arrives.
   message = message
     .. "\n\n## How to submit your answer\n"
-    .. "You are given several turns. Only your **last** message is read; everything before it is discarded, whether it was a plan, a progress note or a question to yourself.\n"
-    .. "So: work in as many turns as you need, then finish with one final message that is the complete answer on its own. It must not refer to earlier turns, to a previous message, or to work you intend to do next. No preamble, no \"I will now\", no trailing offer to continue. If the task asked for a report, that message is the report."
+    .. "You are given several turns. Everything you write outside the submit_answer tool is discarded, whether it was a plan, a progress note or a question to yourself.\n"
+    .. 'So: work in as many turns as you need, then call submit_answer once with the complete answer in its `answer` argument. It must not refer to earlier turns, to a previous message, or to work you intend to do next. No preamble, no "I will now", no trailing offer to continue. If the task asked for a report, the `answer` argument is the report.'
 
   return message
 end
@@ -143,6 +143,10 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
             agents_enum = true,
             description = "The agent to delegate to, by name. Pick from the listed agents. Omit to use the default agent.",
           },
+          label = {
+            type = "string",
+            description = "A short name for this subtask, shown to the user and used to tell one delegated answer from another. Give one whenever you run more than one agent.",
+          },
           audit = {
             type = "boolean",
             description = "Ask the user for permission to see a record of the calls the agent made, after its answer. The record carries the argument targets, so it may contain secrets. Omit for the answer alone.",
@@ -236,6 +240,14 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
         })
       end
 
+      -- Concurrent delegations would otherwise overwrite each other's answers.
+      -- The label names the subtask to a reader; the call id makes the key unique
+      -- when two calls carry the same label.
+      local answer_key = vim.trim(tostring(args.label or ""))
+      if answer_key == "" then
+        answer_key = adapter_utils.pairing_id(self.function_call or {}) or fmt("call-%d", depth)
+      end
+
       local settled = false
       local child
       local watchdog
@@ -315,14 +327,30 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
         })
       end
 
-      -- The delegate's answer is its last LLM message carrying no tool calls.
-      -- Reading it from the message history rather than from buffer writes
-      -- avoids picking up the approval prompt and tool chrome.
+      -- The delegate's answer is whatever it handed to the submit_answer tool.
+      -- Nothing else in its history counts: reading the last LLM message meant
+      -- reporting a progress note whenever the delegate was cut short.
       local function read_answer(chat_obj)
-        for i = #chat_obj.messages, 1, -1 do
-          local msg = chat_obj.messages[i]
-          if msg.role == config.constants.LLM_ROLE and not (msg.tools and msg.tools.calls) then
-            local content = vim.trim(msg.content or "")
+        return chat_obj.submitted_answers and chat_obj.submitted_answers[answer_key]
+      end
+
+      ---The delegate's final message, which is its conclusion when it made tool
+      ---calls and its best guess when it did not. Anything written before the
+      ---last tool call is work in progress, so it is skipped.
+      ---@param chat_obj CodeCompanion.Chat
+      ---@return string|nil
+      local function get_final_message(chat_obj)
+        local last_tool_call_at = 0
+        for index, message in ipairs(chat_obj.messages) do
+          if message.tools and message.tools.calls then
+            last_tool_call_at = index
+          end
+        end
+
+        for index = #chat_obj.messages, last_tool_call_at + 1, -1 do
+          local message = chat_obj.messages[index]
+          if message.role == config.constants.LLM_ROLE and not (message.tools and message.tools.calls) then
+            local content = vim.trim(message.content or "")
             if content ~= "" then
               return content
             end
@@ -330,12 +358,15 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
         end
       end
 
-      -- Collect what the delegate actually did. Each tool call in its history
-      -- becomes one entry, deduplicated by call id so a streamed call that
-      -- arrives across several messages counts once. The arguments are kept:
+      -- Collect what the delegate did. The trail is rendered from this list,
+      -- and submit_answer is dropped there rather than here, because
+      -- describe_missing_answer needs to know the call was made.
+      --
+      -- Each call becomes one entry, deduplicated by call id so a streamed call
+      -- arriving across several messages counts once. The arguments are kept:
       -- "read_file" alone doesn't say which file was read.
-      local seen = {}
       local function read_tool_calls(chat_obj)
+        local seen = {}
         local calls = {}
         for _, msg in ipairs(chat_obj.messages) do
           for _, call in ipairs((msg.tools and msg.tools.calls) or {}) do
@@ -345,14 +376,34 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
                 seen[id] = true
               end
               local fn = call["function"] or {}
-              table.insert(calls, {
-                name = fn.name or call.name or "unknown",
-                arguments = fn.arguments,
-              })
+              table.insert(calls, { name = fn.name or call.name or "unknown", arguments = fn.arguments })
             end
           end
         end
         return calls
+      end
+
+      ---Say why the delegate handed back nothing, so the cause is read off the
+      ---evidence rather than guessed at
+      ---@param chat_obj CodeCompanion.Chat
+      ---@return string
+      local function describe_missing_answer(chat_obj)
+        local stored_keys = vim.tbl_keys(chat_obj.submitted_answers or {})
+        local called_submit_answer = false
+        for _, call in ipairs(read_tool_calls(chat_obj)) do
+          if call.name == "submit_answer" then
+            called_submit_answer = true
+          end
+        end
+
+        return fmt(
+          "The `%s` agent returned no output.\n- answer key: %s\n- answers stored: %s\n- called submit_answer: %s\n- tool calls made: %d",
+          adapter_name,
+          answer_key,
+          #stored_keys > 0 and table.concat(stored_keys, ", ") or "none",
+          tostring(called_submit_answer),
+          #read_tool_calls(chat_obj)
+        )
       end
 
       -- Render the audit trail: every call, in the order made, with its
@@ -360,23 +411,31 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
       -- cannot tell one command from nineteen hidden ones, and has to guess.
       -- So nothing is dropped except at a call boundary, and the drop is
       -- counted rather than silent.
+      --
+      -- submit_answer is left out. Its argument is the whole answer, which is
+      -- already at the front of the payload; counted too, it appears twice and
+      -- takes half the 25K budget with it. A delegate whose only call was
+      -- submit_answer therefore has an empty trail, and a delegate that made no
+      -- calls at all must not read as having audited its own answer.
       ---@param calls { name: string, arguments: string|nil }[]
       ---@return string
       local function build_audit(calls)
-        if #calls == 0 then
+        local lines = {}
+        for _, call in ipairs(calls) do
+          if call.name ~= "submit_answer" then
+            local arguments = call.arguments
+            if type(arguments) ~= "string" or arguments == "" then
+              arguments = "{}"
+            end
+            table.insert(lines, fmt("- %s %s", call.name, arguments))
+          end
+        end
+
+        if #lines == 0 then
           return "The agent made no tool calls."
         end
 
-        local lines = {}
-        for _, call in ipairs(calls) do
-          local arguments = call.arguments
-          if type(arguments) ~= "string" or arguments == "" then
-            arguments = "{}"
-          end
-          table.insert(lines, fmt("- %s %s", call.name, arguments))
-        end
-
-        return fmt("Audit trail of the agent's %d calls:\n%s", #calls, table.concat(lines, "\n"))
+        return fmt("Audit trail of the agent's %d calls:\n%s", #lines, table.concat(lines, "\n"))
       end
 
       -- Hand the answer to the parent, with the audit trail behind it when the
@@ -427,6 +486,10 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
           or require("codecompanion.utils.context").get(api.nvim_get_current_buf()),
         tools = granted,
         mcp_servers = "none",
+        -- The delegate reports through submit_answer, so it is always offered
+        -- regardless of what the parent granted it
+        forced_tools = { "submit_answer" },
+        submitted_answer_key = answer_key,
         -- Created hidden. Opening a window inside the parent's tool execution
         -- is what deadlocked things, so the child is shown on demand instead -
         -- see the ToolApprovalRequested hook below.
@@ -436,14 +499,37 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
         title = fmt("Delegated task (depth %d): %s", depth + 1, args.task:sub(1, 48)),
         callbacks = {
           on_completed = function(chat_obj, meta)
+            local final_message = get_final_message(chat_obj)
+
             if meta and meta.error then
+              -- The work is not lost just because the last turn failed, so the
+              -- conclusion is handed over with the failure named beside it
+              if final_message then
+                return deliver(
+                  fmt(
+                    "%s\n\n[The agent's last turn failed: %s. The text above is its final message, which was never checked for standing on its own]",
+                    final_message,
+                    meta.error
+                  ),
+                  read_tool_calls(chat_obj)
+                )
+              end
               return finish("error", fmt("The `%s` agent failed: %s", adapter_name, meta.error))
             end
+
             local answer = read_answer(chat_obj)
-            if not answer then
-              return finish("error", fmt("The `%s` agent returned no output", adapter_name))
+            if answer then
+              return deliver(answer, read_tool_calls(chat_obj))
             end
-            return deliver(answer, read_tool_calls(chat_obj))
+
+            if final_message then
+              return deliver(
+                fmt("%s\n\n[Taken from the agent's final message: it did not call submit_answer]", final_message),
+                read_tool_calls(chat_obj)
+              )
+            end
+
+            return finish("error", describe_missing_answer(chat_obj))
           end,
           -- Chat:done returns early when the child's status is empty - which is
           -- what a cancelled request leaves behind - so on_completed never runs

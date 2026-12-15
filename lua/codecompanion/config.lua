@@ -239,6 +239,11 @@ The user is working on a %s machine. Please respond with system specific command
           description = "Ask the user questions to clarify requirements or validate assumptions",
           visible = false,
         },
+        ["submit_answer"] = {
+          path = "interactions.chat.tools.builtin.submit_answer",
+          description = "Deliver a delegated agent's finished answer to the agent that asked for it",
+          visible = false,
+        },
         ["create_file"] = {
           path = "interactions.chat.tools.builtin.create_file",
           description = "Create a file in the current working directory",
