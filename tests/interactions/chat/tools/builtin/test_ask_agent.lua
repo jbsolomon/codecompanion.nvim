@@ -768,6 +768,97 @@ T["DOES NOT pass a reasoning level to an agent with no effort setting"] = functi
   h.eq({}, child.lua_get("_G.delegate_settings"))
 end
 
+T["writes the reasoning level as the agent's own schema key and value"] = function()
+  child.lua([[
+    local Adapter = require("codecompanion.adapters.http")
+    package.loaded["codecompanion.adapters"].resolve = function()
+      return Adapter.new({
+        name = "gemini",
+        type = "http",
+        roles = { llm = "assistant", user = "user" },
+        schema = {
+          model = { default = "test-model" },
+          thinking_level = { mapping = "body.generation_config", choices = { "none", "low", "medium", "high" } },
+        },
+      })
+    end
+
+    _G.result = nil
+    _G.answer_delegate = nil
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "gemini" } },
+      { task = "Summarise the repo", reasoning = "low" },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  h.eq({ thinking_level = "low" }, child.lua_get("_G.delegate_settings"))
+end
+
+T["DOES NOT send the canonical level where the agent spells it differently"] = function()
+  child.lua([[
+    local Adapter = require("codecompanion.adapters.http")
+    package.loaded["codecompanion.adapters"].resolve = function()
+      return Adapter.new({
+        name = "openai_legacy",
+        type = "http",
+        roles = { llm = "assistant", user = "user" },
+        schema = {
+          model = { default = "test-model" },
+          reasoning_effort = { mapping = "parameters", choices = { "minimal", "low", "medium", "high" } },
+        },
+      })
+    end
+
+    _G.result = nil
+    _G.answer_delegate = nil
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "openai_legacy" } },
+      { task = "Summarise the repo", reasoning = "off" },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  h.eq({ reasoning_effort = "minimal" }, child.lua_get("_G.delegate_settings"))
+end
+
+T["turns thinking off on the key that carries it, for an agent whose effort key does not"] = function()
+  child.lua([[
+    local Adapter = require("codecompanion.adapters.http")
+    package.loaded["codecompanion.adapters"].resolve = function()
+      return Adapter.new({
+        name = "deepseek",
+        type = "http",
+        roles = { llm = "assistant", user = "user" },
+        schema = {
+          model = { default = "test-model" },
+          reasoning_effort = { mapping = "parameters", choices = { "high", "max" } },
+          ["thinking.type"] = { mapping = "parameters", choices = { "enabled", "disabled" } },
+        },
+      })
+    end
+
+    _G.result = nil
+    _G.answer_delegate = nil
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "deepseek" } },
+      { task = "Summarise the repo", reasoning = "off" },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  h.eq({ ["thinking.type"] = "disabled" }, child.lua_get("_G.delegate_settings"))
+end
+
 T["the parent's ask_agent config is restored after delegation"] = function()
   child.lua([[
     local config = require("codecompanion.config")

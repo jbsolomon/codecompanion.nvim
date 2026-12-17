@@ -7,8 +7,68 @@ local fmt = string.format
 local CONSTANTS = {
   -- A chain of agents delegating to each other must not run forever
   MAX_DEPTH = 3,
-  -- How much thinking the delegate does
-  REASONING_LEVELS = { "low", "medium", "high", "xhigh" },
+  -- How much thinking the delegate does. These are the canonical levels; each
+  -- adapter's schema key and level values are looked up in REASONING_SETTINGS
+  REASONING_LEVELS = { "off", "low", "medium", "high", "xhigh" },
+  -- How each adapter spells the canonical levels. Every level names the schema
+  -- key it is written to and the value that key holds, because a level does not
+  -- always sit on the effort key: DeepSeek and Kimi carry "off" on "thinking.type"
+  -- because their effort key has no value for it.
+  -- An adapter absent from this table speaks the OpenAI spelling, which
+  -- DEFAULT_REASONING_VALUES holds.
+  REASONING_SETTINGS = {
+    openai_legacy = {
+      levels = {
+        off = { key = "reasoning_effort", value = "minimal" },
+        low = { key = "reasoning_effort", value = "low" },
+        medium = { key = "reasoning_effort", value = "medium" },
+        -- No xhigh here; the schema's ceiling is high
+        high = { key = "reasoning_effort", value = "high" },
+        xhigh = { key = "reasoning_effort", value = "high" },
+      },
+    },
+    gemini = {
+      levels = {
+        off = { key = "thinking_level", value = "none" },
+        low = { key = "thinking_level", value = "low" },
+        medium = { key = "thinking_level", value = "medium" },
+        high = { key = "thinking_level", value = "high" },
+        xhigh = { key = "thinking_level", value = "high" },
+      },
+    },
+    -- DeepSeek V4 carries only high and max on the effort key
+    deepseek = {
+      levels = {
+        off = { key = "thinking.type", value = "disabled" },
+        low = { key = "reasoning_effort", value = "high" },
+        medium = { key = "reasoning_effort", value = "high" },
+        high = { key = "reasoning_effort", value = "high" },
+        xhigh = { key = "reasoning_effort", value = "max" },
+      },
+    },
+    -- Kimi K2.7 carries only max on the effort key
+    kimi = {
+      levels = {
+        off = { key = "thinking.type", value = "disabled" },
+        low = { key = "reasoning_effort", value = "max" },
+        medium = { key = "reasoning_effort", value = "max" },
+        high = { key = "reasoning_effort", value = "max" },
+        xhigh = { key = "reasoning_effort", value = "max" },
+      },
+    },
+  },
+  -- What to send for an adapter with no entry above. OpenAI is the one adapter
+  -- whose schema already speaks the canonical levels, so its values are the
+  -- fallback; the key they land on is whichever effort key the schema defines.
+  DEFAULT_REASONING_VALUES = {
+    off = "none",
+    low = "low",
+    medium = "medium",
+    high = "high",
+    xhigh = "xhigh",
+  },
+  -- Keys tried in turn to find where that value goes
+  DEFAULT_REASONING_KEYS = { "reasoning.effort", "reasoning_effort" },
   -- The whole payload: the answer first, then the audit trail when one was
   -- requested. The answer is never cut by the trail, so the trail is what
   -- gives way, and it gives way at a call boundary.
@@ -66,21 +126,30 @@ local function configured_agents(tool_opts)
   return #names > 0 and names or nil
 end
 
----The reasoning setting key the adapter's schema uses for effort, if any
----@param adapter_schema table
----@return string|nil
-local function reasoning_setting_key(adapter_schema)
-  for _, key in ipairs({ "reasoning.effort", "reasoning_effort" }) do
-    if adapter_schema and type(adapter_schema[key]) == "table" then
-      return key
+---The reasoning setting for an adapter: the schema key and value a canonical
+---level is written as. An adapter with no entry of its own gets the OpenAI
+---values, placed on whichever effort key its schema actually defines.
+---@param adapter CodeCompanion.HTTPAdapter
+---@param opts { level: string }
+---@return { key: string, value: string }|nil
+local function reasoning_setting(adapter, opts)
+  local settings = CONSTANTS.REASONING_SETTINGS[adapter.name or ""]
+  if settings then
+    return settings.levels[opts.level]
+  end
+
+  for _, key in ipairs(CONSTANTS.DEFAULT_REASONING_KEYS) do
+    if type(adapter.schema[key]) == "table" then
+      return { key = key, value = CONSTANTS.DEFAULT_REASONING_VALUES[opts.level] }
     end
   end
+
   return nil
 end
 
 ---Build the settings for the delegate's chat, asking for a reasoning level the
----adapter's schema can actually carry. Adapters that define no effort key keep
----their default, and an unsupported level is dropped rather than sent.
+---adapter's schema can actually carry. Adapters that define no such key keep
+---their default, and a level the schema cannot carry is dropped rather than sent.
 ---@param opts { adapter: CodeCompanion.HTTPAdapter, level?: string }
 ---@return table
 local function build_delegate_settings(opts)
@@ -90,10 +159,15 @@ local function build_delegate_settings(opts)
     return settings
   end
 
-  local key = reasoning_setting_key(opts.adapter.schema)
-  if not key then
+  local level_setting = reasoning_setting(opts.adapter, { level = opts.level })
+
+  if not level_setting then
+    log:warn("[ask_agent] The `%s` agent has no reasoning setting for `%s`", opts.adapter.name, opts.level)
     return settings
   end
+
+  local key = level_setting.key
+  local value = level_setting.value
 
   local schema = opts.adapter.schema[key]
   local choices = schema.choices
@@ -101,12 +175,12 @@ local function build_delegate_settings(opts)
     choices = choices(opts.adapter, { async = false })
   end
 
-  if type(choices) == "table" and #choices > 0 and not vim.tbl_contains(choices, opts.level) then
+  if type(choices) == "table" and #choices > 0 and not vim.tbl_contains(choices, value) then
     log:warn("[ask_agent] The `%s` agent does not support a reasoning level of `%s`", opts.adapter.name, opts.level)
     return settings
   end
 
-  settings[key] = opts.level
+  settings[key] = value
 
   return settings
 end
@@ -164,7 +238,7 @@ The answer you get back is the agent's answer. Report it to the user.
 
 Set `audit = true` to also receive a record of every call the agent made, in order, each with its arguments whole, placed after the answer. The record is the least controlled part of the output: a delegate that ran a shell command can put a secret in it. The user decides, per call, whether you see it. When they withhold it the answer says so. Don't request audit for a subtask whose answer already tells you what you need.
 
-Set `reasoning` to change how much the agent thinks. `low` for a mechanical task such as a lookup, `high` or above for work that needs weighing options. Omit to leave the agent's own default in place.]],
+Set `reasoning` to change how much the agent thinks. `off` for a task that needs no thinking, `low` for a mechanical task such as a lookup, `high` or above for work that needs weighing options. Omit to leave the agent's own default in place.]],
 
   schema = {
     type = "function",
