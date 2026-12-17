@@ -137,6 +137,9 @@ local T = new_set({
 
         local real_new = chat_module.new
         chat_module.new = function(opts)
+          if opts and opts.title and opts.title:find("Delegated task") then
+            _G.delegate_settings = opts.settings
+          end
           local instance = real_new(opts)
           if instance and opts and opts.title and opts.title:find("Delegated task") then
             local real_done = instance.done
@@ -686,6 +689,83 @@ T["the tool schema requires a task"] = function()
   h.eq("ask_agent", schema.name)
   h.expect_tbl_contains("task", schema.parameters.required)
   h.expect_truthy(schema.parameters.properties.adapter)
+end
+
+T["passes a reasoning level the delegate's agent supports"] = function()
+  child.lua([[
+    local Adapter = require("codecompanion.adapters.http")
+    package.loaded["codecompanion.adapters"].resolve = function()
+      return Adapter.new({
+        name = "test_adapter",
+        type = "http",
+        roles = { llm = "assistant", user = "user" },
+        schema = {
+          model = { default = "test-model" },
+          ["reasoning.effort"] = { mapping = "parameters", choices = { "medium", "high" } },
+        },
+      })
+    end
+
+    _G.result = nil
+    _G.answer_delegate = nil
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "test_adapter" } },
+      { task = "Summarise the repo", reasoning = "high" },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  h.eq({ ["reasoning.effort"] = "high" }, child.lua_get("_G.delegate_settings"))
+end
+
+T["DOES NOT pass a reasoning level the delegate's agent does NOT support"] = function()
+  -- "low" is absent from the test adapter's choices. Sending it would put a
+  -- value the endpoint rejects in the request, so the delegate keeps its own
+  -- default instead.
+  child.lua([[
+    _G.result = nil
+    _G.answer_delegate = nil
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "test_adapter" } },
+      { task = "Summarise the repo", reasoning = "low" },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  h.eq({}, child.lua_get("_G.delegate_settings"))
+end
+
+T["DOES NOT pass a reasoning level to an agent with no effort setting"] = function()
+  child.lua([[
+    local Adapter = require("codecompanion.adapters.http")
+    package.loaded["codecompanion.adapters"].resolve = function()
+      return Adapter.new({
+        name = "test_adapter",
+        type = "http",
+        roles = { llm = "assistant", user = "user" },
+        schema = { model = { default = "test-model" } },
+      })
+    end
+
+    _G.result = nil
+    _G.answer_delegate = nil
+    _G.injected = false
+    local tool = require("codecompanion.interactions.chat.tools.builtin.ask_agent")
+    tool.cmds[1](
+      { opts = { adapter = "test_adapter" } },
+      { task = "Summarise the repo", reasoning = "high" },
+      { output_cb = function(msg) _G.result = msg end }
+    )
+    vim.wait(2000, function() return _G.result ~= nil end, 20)
+  ]])
+
+  h.eq({}, child.lua_get("_G.delegate_settings"))
 end
 
 T["the parent's ask_agent config is restored after delegation"] = function()

@@ -7,6 +7,8 @@ local fmt = string.format
 local CONSTANTS = {
   -- A chain of agents delegating to each other must not run forever
   MAX_DEPTH = 3,
+  -- How much thinking the delegate does
+  REASONING_LEVELS = { "low", "medium", "high", "xhigh" },
   -- The whole payload: the answer first, then the audit trail when one was
   -- requested. The answer is never cut by the trail, so the trail is what
   -- gives way, and it gives way at a call boundary.
@@ -64,6 +66,51 @@ local function configured_agents(tool_opts)
   return #names > 0 and names or nil
 end
 
+---The reasoning setting key the adapter's schema uses for effort, if any
+---@param adapter_schema table
+---@return string|nil
+local function reasoning_setting_key(adapter_schema)
+  for _, key in ipairs({ "reasoning.effort", "reasoning_effort" }) do
+    if adapter_schema and type(adapter_schema[key]) == "table" then
+      return key
+    end
+  end
+  return nil
+end
+
+---Build the settings for the delegate's chat, asking for a reasoning level the
+---adapter's schema can actually carry. Adapters that define no effort key keep
+---their default, and an unsupported level is dropped rather than sent.
+---@param opts { adapter: CodeCompanion.HTTPAdapter, level?: string }
+---@return table
+local function build_delegate_settings(opts)
+  local settings = {}
+
+  if not opts.level then
+    return settings
+  end
+
+  local key = reasoning_setting_key(opts.adapter.schema)
+  if not key then
+    return settings
+  end
+
+  local schema = opts.adapter.schema[key]
+  local choices = schema.choices
+  if type(choices) == "function" then
+    choices = choices(opts.adapter, { async = false })
+  end
+
+  if type(choices) == "table" and #choices > 0 and not vim.tbl_contains(choices, opts.level) then
+    log:warn("[ask_agent] The `%s` agent does not support a reasoning level of `%s`", opts.adapter.name, opts.level)
+    return settings
+  end
+
+  settings[key] = opts.level
+
+  return settings
+end
+
 ---Does the user's config permit audit at all?
 ---@param tool_opts table
 ---@return boolean
@@ -115,7 +162,9 @@ You decide what the agent may do: pass the tool names it needs in the `tools` ar
 
 The answer you get back is the agent's answer. Report it to the user.
 
-Set `audit = true` to also receive a record of every call the agent made, in order, each with its arguments whole, placed after the answer. The record is the least controlled part of the output: a delegate that ran a shell command can put a secret in it. The user decides, per call, whether you see it. When they withhold it the answer says so. Don't request audit for a subtask whose answer already tells you what you need.]],
+Set `audit = true` to also receive a record of every call the agent made, in order, each with its arguments whole, placed after the answer. The record is the least controlled part of the output: a delegate that ran a shell command can put a secret in it. The user decides, per call, whether you see it. When they withhold it the answer says so. Don't request audit for a subtask whose answer already tells you what you need.
+
+Set `reasoning` to change how much the agent thinks. `low` for a mechanical task such as a lookup, `high` or above for work that needs weighing options. Omit to leave the agent's own default in place.]],
 
   schema = {
     type = "function",
@@ -150,6 +199,11 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
           audit = {
             type = "boolean",
             description = "Ask the user for permission to see a record of the calls the agent made, after its answer. The record carries the argument targets, so it may contain secrets. Omit for the answer alone.",
+          },
+          reasoning = {
+            type = "string",
+            enum = CONSTANTS.REASONING_LEVELS,
+            description = "How much the agent thinks before it answers. Omit to use the agent's own default.",
           },
         },
         required = { "task" },
@@ -480,6 +534,7 @@ Set `audit = true` to also receive a record of every call the agent made, in ord
 
       child = require("codecompanion.interactions.chat").new({
         adapter = resolved,
+        settings = build_delegate_settings({ adapter = resolved, level = args.reasoning }),
         -- Inherit the caller's buffer context so the delegate sees the same
         -- editor state the parent was working against
         buffer_context = (self.opts and self.opts.buffer_context)
