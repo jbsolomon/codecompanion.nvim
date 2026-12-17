@@ -2111,6 +2111,9 @@ end
 ---@return CodeCompanion.Chat
 function Chat:set_title(title)
   assert(type(title) == "string", "title must be a string")
+  -- The title is written as one buffer line, and nvim_buf_set_lines rejects a
+  -- newline inside it
+  assert(not title:find("\n"), fmt("title must not contain newlines, got: %s", title))
 
   self.title = title
   self.ui.title = title

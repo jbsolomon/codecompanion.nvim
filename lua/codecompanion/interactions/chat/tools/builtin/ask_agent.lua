@@ -625,7 +625,9 @@ Set `reasoning` to change how much the agent thinks. `off` for a task that needs
         hidden = true,
         -- Every tool call in the delegate is put to the user
         approval_mode = tool_opts.approval_mode or "ask",
-        title = fmt("Delegated task (depth %d): %s", depth + 1, args.task:sub(1, 48)),
+        -- A newline in the task would reach the title, and the title is written
+        -- as one buffer line
+        title = fmt("Delegated task (depth %d): %s", depth + 1, vim.trim(args.task:gsub("%s+", " ")):sub(1, 48)),
         callbacks = {
           on_completed = function(chat_obj, meta)
             local final_message = get_final_message(chat_obj)

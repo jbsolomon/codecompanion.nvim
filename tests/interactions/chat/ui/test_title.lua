@@ -103,4 +103,16 @@ T["Title"]["DOES NOT send the H1 to the LLM"] = function()
   h.eq("What does this do?", message)
 end
 
+T["Title"]["rejects a title that spans more than one line"] = function()
+  local error = child.lua([[
+    _G.chat = h.setup_chat_buffer({ display = { chat = { title = { position = "buffer" } } } })
+    local ok, err = pcall(function()
+      chat:set_title("first line\nsecond line")
+    end)
+    return err
+  ]])
+
+  h.expect_match(error, "title must not contain newlines")
+end
+
 return T
